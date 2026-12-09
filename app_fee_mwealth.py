@@ -389,17 +389,55 @@ def build_fee_registry(ctrl: pd.DataFrame, fee_tables, ref_col: str, ref_date: d
     return df[keep].copy(), group_view.sort_values("Grupo_chave").reset_index(drop=True)
 
 def read_xp_daily(file, year: int, month: int) -> pd.DataFrame:
-    df = pd.read_excel(file, sheet_name="Taxa Clientes", dtype=object)
-    ren = {"Codigo Cliente": "Conta", "Patrimonio Liquido": "PL_original", "Data Posicao": "Data"}
-    df = df.rename(columns=ren)
-    req = ["Conta", "PL_original", "Data"]
-    if any(c not in df.columns for c in req):
-        raise ValueError("Arquivo XP não possui Codigo Cliente / Patrimonio Liquido / Data Posicao.")
+    """Lê o relatório diário da XP sem depender do nome da aba.
+
+    O export da XP pode mudar o nome da worksheet entre versões. Por isso o app
+    procura automaticamente a aba que contenha as colunas de conta, PL e data.
+    """
+    xls = pd.ExcelFile(file)
+
+    aliases = {
+        "Conta": {"codigo cliente", "código cliente", "conta", "codigo", "código"},
+        "PL_original": {"patrimonio liquido", "patrimônio líquido", "pl", "valor pl", "patrimonio"},
+        "Data": {"data posicao", "data posição", "data de posicao", "data de posição", "data"},
+    }
+
+    chosen = None
+    detected = None
+    for sheet in xls.sheet_names:
+        try:
+            probe = pd.read_excel(xls, sheet_name=sheet, dtype=object)
+        except Exception:
+            continue
+        norm_cols = {norm_text(c).lower(): c for c in probe.columns}
+        mapping = {}
+        for target, names in aliases.items():
+            match = next((orig for norm, orig in norm_cols.items() if norm in names), None)
+            if match is not None:
+                mapping[target] = match
+        if len(mapping) == 3:
+            chosen = probe
+            detected = mapping
+            break
+
+    if chosen is None or detected is None:
+        available = ", ".join(xls.sheet_names)
+        raise ValueError(
+            "Não encontrei uma aba com as colunas de Conta, Patrimônio Líquido e Data de Posição. "
+            f"Abas disponíveis: {available}."
+        )
+
+    df = chosen.rename(columns={
+        detected["Conta"]: "Conta",
+        detected["PL_original"]: "PL_original",
+        detected["Data"]: "Data",
+    })
     df["Conta_norm"] = df["Conta"].map(norm_account)
     df["Data"] = df["Data"].map(excel_date)
     df["PL_original"] = pd.to_numeric(df["PL_original"], errors="coerce")
     start, end = month_bounds(year, month)
     df = df[df["Data"].between(start, end)].copy()
+    df = df[df["Conta_norm"].ne("") & df["PL_original"].notna() & df["Data"].notna()].copy()
     df["Corretora"] = "XP"
     df["Moeda"] = "BRL"
     df["PTAX"] = 1.0
@@ -589,7 +627,8 @@ def calculate_fees(mov: pd.DataFrame, registry: pd.DataFrame) -> tuple[pd.DataFr
 
     reg = registry[[
         "Conta_norm", "Corretora", "Grupo_chave", "Grupo Familiar", "Cliente", "Tabela Fee",
-        "PL_ref_BRL", "PL_Grupo_Ref_BRL", "Participacao_no_Grupo", "Fee_aa", "Regra_Fee"
+        "PL_ref_original", "Moeda_ref", "PTAX_ref", "PL_ref_BRL", "PL_Grupo_Ref_BRL",
+        "Participacao_no_Grupo", "Fee_aa", "Regra_Fee"
     ]].copy()
 
     out = mov.merge(reg, on=["Conta_norm", "Corretora"], how="inner")
@@ -765,7 +804,9 @@ def build_billing_summary(detail: pd.DataFrame, registry: pd.DataFrame) -> tuple
     if annotated.empty:
         return annotated, pd.DataFrame()
 
-    # Primeiro resume cada conta de origem; assim PL diário vira PL médio e não soma dias.
+    # Resume cada conta de origem usando o PL DE REFERÊNCIA do fechamento.
+    # O fee continua vindo da soma do cálculo diário/mensal; não usamos PL médio
+    # no resumo operacional porque ele não participa da matemática da cobrança.
     source = (
         annotated.groupby([
             "Corretora", "Conta_norm", "Corretora_Cobranca", "Conta_Cobranca",
@@ -773,15 +814,15 @@ def build_billing_summary(detail: pd.DataFrame, registry: pd.DataFrame) -> tuple
             "XP_Global_Incorporado", "Observacao_Cobranca"
         ], dropna=False)
         .agg(
-            PL_Base_Original=("PL_original", "mean"),
-            PL_Base_BRL=("PL_BRL", "mean"),
+            PL_Referencia_Original=("PL_ref_original", "first"),
+            PL_Referencia_BRL=("PL_ref_BRL", "first"),
             Fee_Origem=("Fee_Calculado", "sum"),
         )
         .reset_index()
     )
-    source["PL_XP_Global_USD"] = source["PL_Base_Original"].where(source["Corretora"].eq("XP GLOBAL"), 0.0)
-    source["PL_XP_Global_BRL"] = source["PL_Base_BRL"].where(source["Corretora"].eq("XP GLOBAL"), 0.0)
-    source["PL_Local_BRL"] = source["PL_Base_BRL"].where(~source["Corretora"].eq("XP GLOBAL"), 0.0)
+    source["PL_XP_Global_USD"] = source["PL_Referencia_Original"].where(source["Corretora"].eq("XP GLOBAL"), 0.0)
+    source["PL_XP_Global_BRL"] = source["PL_Referencia_BRL"].where(source["Corretora"].eq("XP GLOBAL"), 0.0)
+    source["PL_Local_BRL"] = source["PL_Referencia_BRL"].where(~source["Corretora"].eq("XP GLOBAL"), 0.0)
     source["Fee_XP_Global"] = source["Fee_Origem"].where(source["Corretora"].eq("XP GLOBAL"), 0.0)
     source["Fee_Local"] = source["Fee_Origem"].where(~source["Corretora"].eq("XP GLOBAL"), 0.0)
     source["Conta_XP_Global"] = source["Conta_norm"].where(source["Corretora"].eq("XP GLOBAL"), "")
@@ -836,7 +877,7 @@ def billing_summary_display(billing: pd.DataFrame) -> pd.DataFrame:
     out["Corretora"] = d["Corretora_Cobranca"]
     out["Conta para Cobrança"] = d["Conta_Cobranca"]
     out["Fee a.a."] = d["Fee_aa"].map(lambda x: fmt_pct(x, 3))
-    out["PL Base Local"] = d["PL_Local_BRL"].map(fmt_brl)
+    out["PL Referência Local"] = d["PL_Local_BRL"].map(fmt_brl)
     out["PL XP Global USD"] = d["PL_XP_Global_USD"].map(lambda x: fmt_usd(x) if float(x or 0) != 0 else "—")
     out["PL XP Global BRL"] = d["PL_XP_Global_BRL"].map(lambda x: fmt_brl(x) if float(x or 0) != 0 else "—")
     out["Fee Local"] = d["Fee_Local"].map(fmt_brl)
@@ -1012,7 +1053,7 @@ def _billing_export(billing: pd.DataFrame) -> pd.DataFrame:
         "Corretora_Cobranca": "Corretora Cobrança",
         "Conta_Cobranca": "Conta para Cobrança",
         "Fee_aa": "Fee a.a.",
-        "PL_Local_BRL": "PL Base Local BRL",
+        "PL_Local_BRL": "PL Referência Local BRL",
         "PL_XP_Global_USD": "PL XP Global USD",
         "PL_XP_Global_BRL": "PL XP Global BRL",
         "Fee_Local": "Fee Local",
@@ -1074,7 +1115,7 @@ def export_excel(registry, groups, detail, billing, year, month, ref_date) -> by
         ["Fechamento usado na segmentação", ref_date.strftime("%d/%m/%Y")],
         ["PTAX de referência", f"{ptax_ref:.4f}" if ptax_ref is not None else "—"],
         ["", ""],
-        ["Resumo Cobranca", "Resumo operacional para cobrança. A XP Global é incorporada à conta XP Brasil do mesmo cliente e aparece destacada em colunas próprias."],
+        ["Resumo Cobranca", "Resumo operacional para cobrança. O PL exibido é o PL de referência do fechamento usado na segmentação. A XP Global é incorporada à conta XP Brasil do mesmo cliente e aparece destacada em colunas próprias."],
         ["Segmentacao", "Fotografia usada para definir a faixa de fee. Inclui custódias auxiliares como Atívore no PL do grupo, sem gerar cobrança própria."],
         ["Grupos", "Consolidado por grupo familiar, separando PL das contas cobradas e PL Atívore usado somente para segmentação."],
         ["Memoria Calculo", "Trilha completa do cálculo por data/conta. Mantém a XP Global como origem separada e informa em qual conta XP Brasil o fee foi incorporado."],
